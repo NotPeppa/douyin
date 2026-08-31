@@ -1,0 +1,339 @@
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const port = process.env.PORT || 3000;
+
+const browserHeaders = {
+  'user-agent':
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+  accept:
+    'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+};
+
+app.use(express.json({ limit: '64kb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.post('/api/parse', async (req, res) => {
+  try {
+    const input = String(req.body?.url || '').trim();
+    const shareUrl = extractUrl(input);
+
+    if (!shareUrl) {
+      return res.status(400).json({ error: '请输入有效的抖音分享链接' });
+    }
+
+    const resolvedUrl = await resolveShareUrl(shareUrl);
+    const awemeId = extractAwemeId(resolvedUrl) || extractAwemeId(shareUrl);
+
+    if (!awemeId) {
+      return res.status(422).json({
+        error: '未能从分享链接中识别视频 ID，请确认链接是公开的抖音视频链接',
+        resolvedUrl,
+      });
+    }
+
+    const item = await fetchAwemeItem(awemeId, resolvedUrl);
+    const video = normalizeItem(item, resolvedUrl);
+
+    res.json(video);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      error: error.message || '解析失败，请稍后重试',
+    });
+  }
+});
+
+app.get('/api/download', async (req, res) => {
+  try {
+    const target = String(req.query.url || '');
+    const filename = sanitizeFilename(String(req.query.filename || 'douyin-video'));
+
+    if (!isAllowedMediaUrl(target)) {
+      return res.status(400).send('无效的视频下载地址');
+    }
+
+    const upstream = await fetch(target, {
+      headers: {
+        ...browserHeaders,
+        referer: 'https://www.douyin.com/',
+      },
+      redirect: 'follow',
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      return res.status(502).send('视频拉取失败');
+    }
+
+    res.setHeader('content-type', upstream.headers.get('content-type') || 'video/mp4');
+    res.setHeader('content-disposition', buildContentDisposition(filename));
+
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) {
+      res.setHeader('content-length', contentLength);
+    }
+
+    for await (const chunk of upstream.body) {
+      res.write(chunk);
+    }
+    res.end();
+  } catch (error) {
+    console.error(error);
+    res.status(500).send('下载失败');
+  }
+});
+
+app.listen(port, () => {
+  console.log(`Douyin parser running at http://localhost:${port}`);
+});
+
+function extractUrl(text) {
+  const match = text.match(/https?:\/\/[^\s，。]+/i);
+  if (!match) return null;
+
+  try {
+    const url = new URL(match[0]);
+    if (!/(^|\.)douyin\.com$|(^|\.)iesdouyin\.com$/.test(url.hostname)) {
+      return null;
+    }
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function resolveShareUrl(url) {
+  const response = await fetch(url, {
+    headers: browserHeaders,
+    redirect: 'follow',
+  });
+
+  if (!response.ok) {
+    throw new Error(`分享链接访问失败：HTTP ${response.status}`);
+  }
+
+  return response.url || url;
+}
+
+function extractAwemeId(url) {
+  try {
+    const parsed = new URL(url);
+    const candidates = [
+      parsed.searchParams.get('modal_id'),
+      parsed.searchParams.get('aweme_id'),
+      parsed.pathname.match(/\/video\/(\d+)/)?.[1],
+      parsed.pathname.match(/\/note\/(\d+)/)?.[1],
+    ];
+    return candidates.find(Boolean) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAwemeItem(awemeId, referer) {
+  const item = await fetchAwemeItemFromPage(awemeId, referer);
+  if (item) return item;
+
+  throw new Error(
+    '无法获取视频详情：分享页未返回数据，可能被风控拦截，请稍后重试',
+  );
+}
+
+// Douyin only embeds videoInfoRes into the share page HTML when the request
+// carries a ttwid cookie. Pass 1 harvests one from Set-Cookie, pass 2 replays it.
+async function fetchAwemeItemFromPage(awemeId, pageUrl) {
+  const urls = [
+    `https://www.iesdouyin.com/share/video/${awemeId}/?region=CN&mid=0`,
+    `https://m.douyin.com/share/video/${awemeId}`,
+    pageUrl,
+    `https://www.douyin.com/share/video/${awemeId}`,
+  ].filter(Boolean);
+
+  let ttwid = null;
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (const url of urls) {
+      try {
+        const headers = ttwid
+          ? { ...browserHeaders, cookie: `ttwid=${ttwid}` }
+          : browserHeaders;
+        const response = await fetch(url, {
+          headers,
+          redirect: 'follow',
+        });
+
+        if (!response.ok) continue;
+
+        ttwid = ttwid || readTtwidCookie(response);
+
+        const html = await response.text();
+        for (const state of extractStateObjects(html)) {
+          const item = findAwemeItem(state, awemeId);
+          if (item) return item;
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    if (!ttwid) break;
+  }
+
+  return null;
+}
+
+function readTtwidCookie(response) {
+  const raw =
+    typeof response.headers.getSetCookie === 'function'
+      ? response.headers.getSetCookie()
+      : [response.headers.get('set-cookie')].filter(Boolean);
+
+  for (const header of raw) {
+    const match = String(header).match(/(?:^|;\s*)ttwid=([^;]+)/);
+    if (match) return match[1];
+  }
+
+  return null;
+}
+
+function extractStateObjects(html) {
+  const objects = [];
+  const renderData = html.match(/<script[^>]+id=["']RENDER_DATA["'][^>]*>([\s\S]*?)<\/script>/i)?.[1];
+  const hydrationData = html.match(
+    /<script[^>]+id=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>([\s\S]*?)<\/script>/i,
+  )?.[1];
+  const routerData = html.match(/<script>\s*window\._ROUTER_DATA\s*=\s*([\s\S]*?)<\/script>/i)?.[1];
+
+  for (const content of [renderData, hydrationData, routerData]) {
+    if (!content) continue;
+
+    const parsed = parseStateContent(content);
+    if (parsed) objects.push(parsed);
+  }
+
+  return objects;
+}
+
+function parseStateContent(content) {
+  const trimmed = content.trim();
+  const candidates = [trimmed];
+
+  try {
+    candidates.push(decodeURIComponent(trimmed));
+  } catch {
+    // Some Douyin state scripts are plain JSON, others are URI encoded JSON.
+  }
+
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
+function findAwemeItem(value, awemeId, seen = new Set()) {
+  if (!value || typeof value !== 'object' || seen.has(value)) return null;
+  seen.add(value);
+
+  if (String(value.aweme_id || value.awemeId || value.id || '') === awemeId && value.video) {
+    return normalizeAwemeShape(value);
+  }
+
+  for (const child of Object.values(value)) {
+    const item = findAwemeItem(child, awemeId, seen);
+    if (item) return item;
+  }
+
+  return null;
+}
+
+function normalizeAwemeShape(item) {
+  if (item.aweme_id) return item;
+
+  return {
+    ...item,
+    aweme_id: item.awemeId || item.id,
+    desc: item.desc || item.title,
+  };
+}
+
+function normalizeItem(item, pageUrl) {
+  const title = item.desc || item.preview_title || `douyin-${item.aweme_id}`;
+  const author = item.author?.nickname || item.author_user_id || '';
+  const cover = firstUrl(item.video?.cover?.url_list) || firstUrl(item.video?.origin_cover?.url_list);
+  const playUrl = firstWatermarkFreeUrl(item.video?.play_addr?.url_list);
+  const downloadUrl = firstWatermarkFreeUrl(item.video?.download_addr?.url_list) || playUrl;
+
+  if (!playUrl && !downloadUrl) {
+    throw new Error('视频详情中没有可用播放地址');
+  }
+
+  const mediaUrl = toWatermarkFreeUrl(downloadUrl || playUrl);
+
+  return {
+    id: item.aweme_id,
+    title,
+    author,
+    cover,
+    duration: item.video?.duration || 0,
+    pageUrl,
+    playUrl,
+    downloadUrl: `/api/download?url=${encodeURIComponent(mediaUrl)}&filename=${encodeURIComponent(title)}`,
+    rawDownloadUrl: mediaUrl,
+  };
+}
+
+function firstUrl(urls) {
+  return Array.isArray(urls) ? urls.find(Boolean) : null;
+}
+
+function firstWatermarkFreeUrl(urls) {
+  if (!Array.isArray(urls)) return null;
+  return urls.find((url) => url && !/playwm/i.test(url)) || urls.find(Boolean) || null;
+}
+
+// The legacy play endpoint serves the same video without watermark.
+function toWatermarkFreeUrl(url) {
+  return url ? url.replace('/aweme/v1/playwm/', '/aweme/v1/play/') : url;
+}
+
+function isAllowedMediaUrl(value) {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === 'https:' &&
+      /(^|\.)(douyin|douyinvod|douyinpic|byteimg|bytecdn|bytedance|ixigua|snssdk)\.com$/.test(
+        url.hostname,
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeFilename(value) {
+  return value
+    .replace(/[\\/:*?"<>|\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80) || 'douyin-video';
+}
+
+function buildContentDisposition(filename) {
+  const fallback = filename.replace(/[^\x20-\x7e]+/g, '').trim() || 'douyin-video';
+  return `attachment; filename="${fallback}.mp4"; filename*=UTF-8''${encodeRFC5987(`${filename}.mp4`)}`;
+}
+
+function encodeRFC5987(value) {
+  return encodeURIComponent(value).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+}
