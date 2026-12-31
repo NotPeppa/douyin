@@ -1,31 +1,46 @@
 // 图文 / 动态图片（slides）解析。
 //
-// 走纯 HTTP，不使用浏览器。需要的只有一份抖音 Cookie，由使用者在页面上填写：
-// 手机上用抓包工具（Hermes、小黄鸟等）打开一次抖音，从请求头里复制 Cookie 即可。
+// 数据来自页面 SSR：带一份抖音 Cookie 请求 https://www.douyin.com/note/{id} 时，服务端
+// 会把整个 aweme 对象塞进 React Server Components 的 flight payload
+// （self.__pace_f.push([1,"7:[...]"])），完整的 images 数组就在里面。
 //
-// 原理：带上有效 Cookie 请求 https://www.douyin.com/note/{id}，页面 SSR 会把整个
-// aweme 对象塞进 React Server Components 的 flight payload
-// （self.__pace_f.push([1,"7:[...]"])），里面就是完整的 images 数组 —— 每张的原图
-// 和动图 mp4 都在，一次请求约 0.7 秒。
+// 为什么必须走浏览器：抖音按 TLS/JA3 指纹做拦截。实测同一 IP、同一时刻，
+// 真 Chrome 能拿到约 960KB 的完整页面，而 curl、curl-impersonate（chrome124）、
+// node fetch 全部只返回 2.4KB 的海外骨架页。指纹伪造过不去，所以用 headless Chrome。
 //
-// 三个 cookie 字段缺一不可（都实测过，少任何一个都退回 72KB 空壳）：
-//   ttwid            设备标识，服务端下发，约 365 天
-//   __ac_signature   风控签名，由浏览器 JS 计算，服务端不下发，所以只能靠人工提供
-//   __ac_nonce       配套随机串，服务端下发，声明 30 分钟但实测更宽松
-//
-// 注意：不要请求分享短链，那一跳会刷新 ttwid 导致签名对不上；先取出 aweme_id
-// 再直接请求 note 页。
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+// 但**不需要 Cookie、不需要预热、不需要 Xvfb**：
+// headless 打开 note 页，服务端 SSR 的 HTML 里就已经有数据了。注意别去等
+// .dySwiperSlide 之类的 DOM 元素——抖音在无头环境下不会把数据渲染成 DOM，
+// 直接取原始响应体解析即可。
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const COOKIE_FILE = path.join(__dirname, '.douyin-cookie.json');
 
-const DESKTOP_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
+// 结果缓存：同一作品短时间重复解析直接返回，减少对抖音的请求
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const cache = new Map();
+// 全局最小请求间隔：抖音限制请求频率，密集请求会被判成异常
+const MIN_INTERVAL_MS = 3000;
+// 页面响应等待上限
+const PAGE_TIMEOUT_MS = 25_000;
 
-const REQUIRED_KEYS = ['ttwid', '__ac_signature', '__ac_nonce'];
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  '/usr/local/bin/chrome-headless-shell',
+  '/opt/chrome-headless-shell-linux64/chrome-headless-shell',
+  '/opt/chrome-headless-shell-linux-arm64/chrome-headless-shell',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].filter(Boolean);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── aweme_id ────────────────────────────────────────────────────────────────
 
@@ -43,152 +58,199 @@ function extractAwemeId(url) {
   }
 }
 
-// ── Cookie ──────────────────────────────────────────────────────────────────
+// ── CDP ─────────────────────────────────────────────────────────────────────
 
-let cookieCache = { value: null, acquiredAt: 0, lastOkAt: 0, source: null };
-
-// 接受用户随意粘贴的内容：完整 Cookie 请求头、带引号的串、甚至整段 JSON。
-// 只认那三个字段，其余全部丢掉。
-export function parseCookieInput(input) {
-  const text = String(input || '').trim();
-  if (!text) throw new Error('Cookie 不能为空');
-
-  const found = {};
-  for (const key of REQUIRED_KEYS) {
-    const m = text.match(new RegExp(`(?:^|[;\\s"'])${key}=([^;\\s"']+)`));
-    if (m) found[key] = m[1];
+class Cdp {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.id = 0;
+    this.pending = new Map();
+    this.handlers = [];
+    this.ready = new Promise((res, rej) => {
+      this.ws.onopen = res;
+      this.ws.onerror = rej;
+    });
+    this.ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+      if (msg.id && this.pending.has(msg.id)) {
+        const slot = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        msg.error ? slot.rej(new Error(msg.error.message)) : slot.res(msg.result);
+        return;
+      }
+      if (msg.method) this.handlers.forEach((h) => h(msg));
+    };
   }
 
-  const missing = REQUIRED_KEYS.filter((k) => !found[k]);
-  if (missing.length) {
-    throw new Error(
-      `Cookie 缺少必需字段：${missing.join('、')}。请从抓包工具里复制完整 Cookie（应包含 ttwid、__ac_signature、__ac_nonce 三项）`,
-    );
+  send(method, params = {}) {
+    return new Promise((res, rej) => {
+      const id = ++this.id;
+      this.pending.set(id, { res, rej });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
   }
 
-  return REQUIRED_KEYS.map((k) => `${k}=${found[k]}`).join('; ');
-}
+  on(handler) {
+    this.handlers.push(handler);
+  }
 
-function loadCookie() {
-  if (process.env.DOUYIN_COOKIE) return process.env.DOUYIN_COOKIE.trim();
-  if (cookieCache.value) return cookieCache.value;
-
-  try {
-    const raw = JSON.parse(readFileSync(COOKIE_FILE, 'utf8'));
-    if (raw.cookie) {
-      cookieCache = {
-        value: raw.cookie,
-        acquiredAt: raw.acquiredAt || 0,
-        lastOkAt: raw.lastOkAt || 0,
-        source: 'file',
-      };
-      return raw.cookie;
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      /* ignore */
     }
-  } catch {
-    /* 还没有保存过 Cookie */
   }
-
-  return null;
 }
 
-function persistCookie() {
-  if (!cookieCache.value) return;
+// ── 浏览器进程 ──────────────────────────────────────────────────────────────
+
+let chromeProcess = null;
+let chromePort = 0;
+let chromeProfile = null;
+let idleTimer = null;
+
+function findChrome() {
+  const hit = CHROME_CANDIDATES.find((p) => existsSync(p));
+  if (!hit) throw new Error('未找到 Chrome / chrome-headless-shell，可用 CHROME_PATH 指定');
+  return hit;
+}
+
+function chromeFlags() {
+  return String(process.env.CHROME_FLAGS || '')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+async function ensureBrowser() {
+  if (chromeProcess && chromeProcess.exitCode === null && chromePort) {
+    const alive = await fetch(`http://127.0.0.1:${chromePort}/json/version`)
+      .then((r) => r.ok)
+      .catch(() => false);
+    if (alive) return chromePort;
+    stopBrowser();
+  }
+
+  chromePort = 9400 + Math.floor(Math.random() * 200);
+  chromeProfile = mkdtempSync(path.join(tmpdir(), 'douyin-cdp-'));
+
+  chromeProcess = spawn(
+    findChrome(),
+    [
+      '--headless=new',
+      `--remote-debugging-port=${chromePort}`,
+      `--user-data-dir=${chromeProfile}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--mute-audio',
+      '--window-size=1280,900',
+      // 容器里是非 root 用户，没有 sandbox 需要的权限
+      ...chromeFlags(),
+      'about:blank',
+    ],
+    { stdio: 'ignore' },
+  );
+  chromeProcess.on('exit', () => {
+    chromeProcess = null;
+  });
+
+  for (let i = 0; i < 100; i++) {
+    const ok = await fetch(`http://127.0.0.1:${chromePort}/json/version`)
+      .then((r) => r.ok)
+      .catch(() => false);
+    if (ok) return chromePort;
+    await sleep(200);
+  }
+
+  stopBrowser();
+  throw new Error('浏览器启动超时');
+}
+
+function stopBrowser() {
+  if (chromeProcess) {
+    try {
+      chromeProcess.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+    chromeProcess = null;
+  }
+  if (chromeProfile) {
+    try {
+      rmSync(chromeProfile, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    chromeProfile = null;
+  }
+  chromePort = 0;
+}
+
+function scheduleIdleShutdown() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(stopBrowser, 120_000);
+  idleTimer.unref?.();
+}
+
+async function withTab(fn) {
+  const port = await ensureBrowser();
+  const tab = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' }).then(
+    (r) => r.json(),
+  );
+  const cdp = new Cdp(tab.webSocketDebuggerUrl);
+
   try {
-    writeFileSync(
-      COOKIE_FILE,
-      JSON.stringify({
-        cookie: cookieCache.value,
-        acquiredAt: cookieCache.acquiredAt,
-        lastOkAt: cookieCache.lastOkAt,
-      }),
-      { mode: 0o600 },
-    );
-  } catch {
-    /* 写不了就算了，内存里还有 */
+    await cdp.ready;
+    await cdp.send('Page.enable');
+    await cdp.send('Network.enable');
+    return await fn(cdp);
+  } finally {
+    cdp.close();
+    fetch(`http://127.0.0.1:${port}/json/close/${tab.id}`).catch(() => {});
+    scheduleIdleShutdown();
   }
 }
 
-// 由页面「Cookie 设置」提交入口调用
-export function saveCookieFromUser(input) {
-  const cookie = parseCookieInput(input);
-  cookieCache = { value: cookie, acquiredAt: Date.now(), lastOkAt: 0, source: 'user' };
+// ── 取页面 HTML ─────────────────────────────────────────────────────────────
 
-  const envLocked = Boolean(process.env.DOUYIN_COOKIE);
-  persistCookie();
+// 抖音的 note 页首屏响应只有约 2.4KB 骨架，数据是页面里的 JS 再去请求、
+// 然后填进 DOM 的。所以要等 DOM 里出现 aweme 数据再取 outerHTML，
+// 不能直接抓首屏响应体。
+async function fetchPageHtml(awemeId) {
+  return withTab(async (cdp) => {
+    await cdp.send('Page.navigate', { url: `https://www.douyin.com/note/${awemeId}` });
 
-  return {
-    cookie,
-    envLocked,
-    status: cookieStatus(),
-  };
-}
+    // 轮询：DOM 体积够大且已含 aweme 数据
+    let ready = false;
+    for (let i = 0; i < 60; i++) {
+      await sleep(400);
+      const r = await cdp.send('Runtime.evaluate', {
+        expression: `(function(){var h=document.documentElement.outerHTML;return h.length>100000 && h.indexOf('awemeId')>=0})()`,
+        returnByValue: true,
+      });
+      if (r.result?.value) {
+        ready = true;
+        break;
+      }
+    }
 
-function markCookieOk() {
-  if (!cookieCache.value) return;
-  cookieCache.lastOkAt = Date.now();
-  persistCookie();
-}
+    const html = await cdp.send('Runtime.evaluate', {
+      expression: 'document.documentElement.outerHTML',
+      returnByValue: true,
+    });
+    const value = html.result?.value || '';
 
-function invalidateCookie() {
-  cookieCache = { value: null, acquiredAt: 0, lastOkAt: 0, source: null };
-  try {
-    rmSync(COOKIE_FILE, { force: true });
-  } catch {
-    /* ignore */
-  }
-}
+    if (!ready && value.length < 100_000) {
+      throw new Error(`页面没有加载出数据（${value.length} 字节），可能被限流，请稍后再试`);
+    }
 
-export function cookieStatus() {
-  const fromEnv = Boolean(process.env.DOUYIN_COOKIE);
-  const value = fromEnv ? process.env.DOUYIN_COOKIE.trim() : cookieCache.value;
-  const now = Date.now();
-
-  let note;
-  if (!value) {
-    note = '尚未设置 Cookie。请在页面「Cookie 设置」里粘贴，或设置环境变量 DOUYIN_COOKIE。';
-  } else if (fromEnv) {
-    note = 'Cookie 来自环境变量 DOUYIN_COOKIE，页面上的设置不会生效。';
-  } else if (cookieCache.lastOkAt) {
-    note = 'Cookie 正在正常工作。';
-  } else {
-    note = 'Cookie 已保存，还没成功解析过作品。';
-  }
-
-  return {
-    configured: Boolean(value),
-    source: fromEnv ? 'env' : cookieCache.value ? cookieCache.source || 'file' : 'none',
-    envLocked: fromEnv,
-    savedAt: cookieCache.acquiredAt ? new Date(cookieCache.acquiredAt).toISOString() : null,
-    lastOkAt: cookieCache.lastOkAt ? new Date(cookieCache.lastOkAt).toISOString() : null,
-    ageMinutes: cookieCache.acquiredAt ? Math.round((now - cookieCache.acquiredAt) / 60000) : null,
-    note,
-  };
+    return value;
+  });
 }
 
 // ── 解析 ────────────────────────────────────────────────────────────────────
-
-async function fetchSlidesViaHttp(awemeId, cookie) {
-  const res = await fetch(`https://www.douyin.com/note/${awemeId}`, {
-    headers: {
-      'user-agent': DESKTOP_UA,
-      accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
-      'accept-language': 'zh-CN,zh;q=0.9',
-      referer: 'https://www.douyin.com/',
-      cookie,
-    },
-  });
-
-  if (!res.ok) return null;
-
-  const html = await res.text();
-  const images = extractImagesFromPayload(html, awemeId);
-  if (!images?.length) return null;
-
-  return {
-    meta: { title: extractTitle(html, awemeId), pageUrl: `https://www.douyin.com/note/${awemeId}` },
-    images,
-  };
-}
 
 // 从 RSC flight payload 里抠出 images 数组。
 // payload 是 self.__pace_f.push([1,"7:[...escaped json...]")，字符是 \\" 双层转义，
@@ -220,8 +282,7 @@ function extractImagesFromPayload(html, awemeId) {
   return null;
 }
 
-// 纯 HTTP 拿到的是 RSC flight 流，没有 <title> 标签，
-// 作者昵称在 aweme.detail.authorInfo.nickname 里（分享卡片上显示的那个名字）。
+// 作者昵称在 aweme.detail.authorInfo.nickname 里（分享卡片上显示的那个名字）
 function extractTitle(html, awemeId) {
   const anchor = html.indexOf(`\\"awemeId\\":\\"${awemeId}\\"`);
   if (anchor >= 0) {
@@ -266,88 +327,95 @@ function pickUrl(list) {
   return list.find((u) => typeof u === 'string' && u.includes('webp')) || list.find(Boolean) || null;
 }
 
-// ── 诊断 ────────────────────────────────────────────────────────────────────
+// ── 节流 ────────────────────────────────────────────────────────────────────
 
-// 排查"为什么 Cookie 明明有效却解析不了"：把每一步的原始响应大小暴露出来。
-// 关键判据是 note 页的体积 —— 有数据约 1 MB，空壳约 72 KB。
-export async function diagnoseSlides(awemeId = '7724024528196511721') {
-  const steps = [];
-  const cookie = loadCookie();
+let lastRequestAt = 0;
+let tail = Promise.resolve();
 
-  const take = async (name, url, withCookie) => {
-    const started = Date.now();
-    try {
-      const res = await fetch(url, {
-        headers: {
-          'user-agent': DESKTOP_UA,
-          accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
-          'accept-language': 'zh-CN,zh;q=0.9',
-          referer: 'https://www.douyin.com/',
-          ...(withCookie && cookie ? { cookie } : {}),
-        },
-      });
-      const body = await res.text();
-      const ip = body.match(/usercip=([\d.]+)/i)?.[1] || null;
-      steps.push({
-        name,
-        status: res.status,
-        bytes: body.length,
-        elapsedMs: Date.now() - started,
-        hasImages: body.includes('\\"images\\":['),
-        seenIp: ip,
-      });
-    } catch (error) {
-      steps.push({ name, error: error.message, elapsedMs: Date.now() - started });
-    }
-  };
-
-  await take('douyin 首页', 'https://www.douyin.com/', false);
-  await take('note 页（不带 Cookie）', `https://www.douyin.com/note/${awemeId}`, false);
-  if (cookie) await take('note 页（带你的 Cookie）', `https://www.douyin.com/note/${awemeId}`, true);
-
-  const withCookie = steps.find((s) => s.name.includes('带你的 Cookie'));
-  let verdict;
-  if (!cookie) {
-    verdict = '还没有 Cookie，请先在「Cookie 设置」里粘贴一份。';
-  } else if (!withCookie) {
-    verdict = '带 Cookie 的请求没有执行。';
-  } else if (withCookie.error) {
-    verdict = `请求失败：${withCookie.error}。可能是容器无法访问 douyin.com（DNS / 网络 / 防火墙）。`;
-  } else if (withCookie.hasImages) {
-    verdict = '一切正常，这份 Cookie 可以解析。如果页面仍报错，请强刷页面后再试。';
-  } else if (withCookie.bytes < 100_000) {
-    verdict =
-      '服务器返回的是空壳页面（约 72KB）。Cookie 没被采纳，最常见原因是抖音按出口 IP 做了限制 —— 机房 IP、境外 IP 更容易被拦。可以换一台机器验证对比。';
-  } else {
-    verdict = '响应体积异常，请把这份诊断结果发出来。';
-  }
-
-  return { ok: Boolean(withCookie?.hasImages), cookie: cookieStatus(), steps, verdict };
+// 串行排队，保证两次真实请求之间至少间隔 MIN_INTERVAL_MS
+function throttled(task) {
+  const run = tail.then(async () => {
+    const wait = MIN_INTERVAL_MS - (Date.now() - lastRequestAt);
+    if (wait > 0) await sleep(wait);
+    lastRequestAt = Date.now();
+    return task();
+  });
+  tail = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
 }
 
 // ── 对外入口 ────────────────────────────────────────────────────────────────
 
-// 返回 { pageUrl, title, images: [{ index, image, video, kind, duration }], via }
+// 返回 { pageUrl, title, images: [{ index, image, video, kind, duration }] }
 export async function parseSlides(shareUrl) {
   const awemeId = extractAwemeId(shareUrl);
   if (!awemeId) throw new Error('没能从链接里识别出作品 ID');
 
-  const cookie = loadCookie();
-  if (!cookie) {
-    const err = new Error('还没有设置 Cookie。请点击页面上方的「Cookie 设置」，粘贴一份抖音 Cookie 后再解析。');
-    err.code = 'COOKIE_MISSING';
-    throw err;
+  const cached = cache.get(awemeId);
+  console.log(`[slides] ${awemeId} 缓存${cached && Date.now() - cached.at < CACHE_TTL_MS ? '命中' : '未命中'}`);
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    return { ...cached.value, cached: true };
   }
 
-  const hit = await fetchSlidesViaHttp(awemeId, cookie).catch(() => null);
-  if (hit) {
-    markCookieOk();
-    return { ...hit.meta, images: normalizeImages(hit.images), via: 'http' };
+  const html = await throttled(() => fetchPageHtml(awemeId));
+
+  const rawImages = extractImagesFromPayload(html, awemeId);
+  if (!rawImages?.length) {
+    throw new Error('没有解析出图片，可能是私密作品，或者请求过于频繁被限制，请稍后再试');
   }
 
-  // 服务器返回空壳 → Cookie 失效或被风控。不要自动删除，
-  // 让用户能看到状态并自己更新（无浏览器环境下删了也补不回来）。
-  const err = new Error('Cookie 已失效或没有权限访问该作品。请在「Cookie 设置」里更新一份新的 Cookie。');
-  err.code = 'COOKIE_INVALID';
-  throw err;
+  const result = {
+    pageUrl: `https://www.douyin.com/note/${awemeId}`,
+    title: extractTitle(html, awemeId),
+    images: normalizeImages(rawImages),
+  };
+
+  if (!result.images.length) throw new Error('作品里没有可用的图片地址');
+
+  cache.set(awemeId, { value: result, at: Date.now() });
+  return result;
+}
+
+// 诊断：把每一步的原始结果暴露出来
+export async function diagnoseSlides(awemeId = '7724024528196511721') {
+  const steps = [];
+  const started = Date.now();
+
+  try {
+    const html = await throttled(() => fetchPageHtml(awemeId));
+    steps.push({
+      name: 'note 页响应体',
+      bytes: html.length,
+      hasPayload: html.includes('\\"awemeId\\":'),
+      hasImages: html.includes('\\"images\\":['),
+      elapsedMs: Date.now() - started,
+    });
+
+    const rawImages = extractImagesFromPayload(html, awemeId);
+    steps.push({
+      name: '解析 images',
+      count: rawImages?.length || 0,
+      ok: Boolean(rawImages?.length),
+    });
+
+    return {
+      ok: Boolean(rawImages?.length),
+      browser: findChrome(),
+      steps,
+      verdict: rawImages?.length
+        ? '一切正常。'
+        : '页面拿到了但没解析出 images，可能是作品类型不同或被限流。',
+    };
+  } catch (error) {
+    steps.push({ name: 'note 页响应体', error: error.message, elapsedMs: Date.now() - started });
+    return { ok: false, browser: null, steps, verdict: `请求失败：${error.message}` };
+  }
+}
+
+export function shutdownBrowser() {
+  clearTimeout(idleTimer);
+  stopBrowser();
 }

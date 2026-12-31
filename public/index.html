@@ -414,106 +414,6 @@
         line-height: 1.6;
       }
 
-      .cookie-panel {
-        margin-top: 18px;
-        border: 1px solid var(--line);
-        border-radius: 18px;
-        background: rgba(255, 255, 255, 0.02);
-        overflow: hidden;
-      }
-
-      .cookie-toggle {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        width: 100%;
-        padding: 14px 18px;
-        background: none;
-        border: 0;
-        color: var(--text);
-        font-size: 14px;
-        cursor: pointer;
-        text-align: left;
-      }
-
-      .cookie-state {
-        margin-left: auto;
-        font-size: 12px;
-        padding: 3px 10px;
-        border-radius: 999px;
-        border: 1px solid var(--line-strong);
-        color: var(--soft);
-      }
-
-      .cookie-state.ok {
-        color: var(--green);
-        border-color: rgba(128, 240, 191, 0.4);
-      }
-
-      .cookie-state.warn {
-        color: #ffd479;
-        border-color: rgba(255, 212, 121, 0.4);
-      }
-
-      .cookie-body {
-        padding: 0 18px 18px;
-        display: grid;
-        gap: 12px;
-      }
-
-      .cookie-hint {
-        margin: 0;
-        color: var(--soft);
-        font-size: 13px;
-        line-height: 1.7;
-      }
-
-      .cookie-body textarea {
-        width: 100%;
-        min-height: 96px;
-        padding: 12px 14px;
-        border-radius: 14px;
-        border: 1px solid var(--line);
-        background: rgba(5, 5, 7, 0.55);
-        color: var(--text);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 12px;
-        line-height: 1.6;
-        resize: vertical;
-      }
-
-      .cookie-actions {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        flex-wrap: wrap;
-      }
-
-      .cookie-actions button {
-        min-height: 40px;
-        padding: 0 18px;
-        border-radius: 999px;
-        border: 0;
-        background: linear-gradient(135deg, var(--cyan), var(--pink));
-        color: #08060e;
-        font-weight: 600;
-        cursor: pointer;
-      }
-
-      .cookie-msg {
-        font-size: 13px;
-      }
-
-      .cookie-msg.ok { color: var(--green); }
-      .cookie-msg.err { color: var(--danger); }
-
-      .cookie-meta {
-        margin: 0;
-        color: var(--soft);
-        font-size: 12px;
-        line-height: 1.7;
-      }
-
       .gallery {
         display: none;
         margin-top: 18px;
@@ -862,25 +762,6 @@
             </form>
             <div id="error" class="error" role="alert"></div>
 
-            <div class="cookie-panel">
-              <button id="cookie-toggle" class="cookie-toggle" type="button">
-                Cookie 设置
-                <span id="cookie-state" class="cookie-state">检查中…</span>
-              </button>
-              <div id="cookie-body" class="cookie-body" hidden>
-                <p class="cookie-hint">
-                  图文作品需要一份抖音 Cookie。手机端用抓包工具（Hermes 等）打开一次抖音，
-                  从任意请求头里复制整段 Cookie 粘贴到这里即可；会自动只保留
-                  <code>ttwid</code>、<code>__ac_signature</code>、<code>__ac_nonce</code> 三项。
-                </p>
-                <textarea id="cookie-input" placeholder="ttwid=...; __ac_signature=...; __ac_nonce=..."></textarea>
-                <div class="cookie-actions">
-                  <button id="cookie-save" type="button">保存 Cookie</button>
-                  <span id="cookie-msg" class="cookie-msg"></span>
-                </div>
-                <p id="cookie-meta" class="cookie-meta"></p>
-              </div>
-            </div>
           </section>
 
           <section class="result-stage" aria-label="解析结果">
@@ -1048,79 +929,6 @@
         download.setAttribute('download', '');
       }
 
-      const cookieToggle = document.querySelector('#cookie-toggle');
-      const cookieBody = document.querySelector('#cookie-body');
-      const cookieState = document.querySelector('#cookie-state');
-      const cookieInput = document.querySelector('#cookie-input');
-      const cookieSave = document.querySelector('#cookie-save');
-      const cookieMsg = document.querySelector('#cookie-msg');
-      const cookieMeta = document.querySelector('#cookie-meta');
-
-      cookieToggle.addEventListener('click', () => {
-        cookieBody.hidden = !cookieBody.hidden;
-      });
-
-      function openCookiePanel() {
-        cookieBody.hidden = false;
-        cookieInput.focus();
-      }
-
-      function renderCookieStatus(status) {
-        if (!status.configured) {
-          cookieState.textContent = '未设置';
-          cookieState.className = 'cookie-state warn';
-        } else if (status.envLocked) {
-          cookieState.textContent = '来自环境变量';
-          cookieState.className = 'cookie-state ok';
-        } else {
-          cookieState.textContent = status.lastOkAt ? '已生效' : '已保存';
-          cookieState.className = 'cookie-state ok';
-        }
-
-        const parts = [status.note];
-        if (status.savedAt) parts.push(`保存于 ${new Date(status.savedAt).toLocaleString('zh-CN')}`);
-        if (status.lastOkAt) parts.push(`最后成功解析 ${new Date(status.lastOkAt).toLocaleString('zh-CN')}`);
-        cookieMeta.textContent = parts.filter(Boolean).join(' · ');
-      }
-
-      async function refreshCookieStatus() {
-        try {
-          const res = await fetch('/api/cookie');
-          renderCookieStatus(await res.json());
-        } catch {
-          cookieState.textContent = '状态未知';
-        }
-      }
-
-      cookieSave.addEventListener('click', async () => {
-        cookieSave.disabled = true;
-        cookieMsg.textContent = '';
-        cookieMsg.className = 'cookie-msg';
-        try {
-          const res = await fetch('/api/cookie', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ cookie: cookieInput.value }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || '保存失败');
-
-          cookieMsg.textContent = data.envLocked
-            ? '已保存，但服务端设置了 DOUYIN_COOKIE 环境变量，环境变量优先。'
-            : '已保存 ✓';
-          cookieMsg.className = 'cookie-msg ok';
-          cookieInput.value = '';
-          renderCookieStatus(data.status);
-        } catch (err) {
-          cookieMsg.textContent = err.message;
-          cookieMsg.className = 'cookie-msg err';
-        } finally {
-          cookieSave.disabled = false;
-        }
-      });
-
-      refreshCookieStatus();
-
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
         submit.disabled = true;
@@ -1136,9 +944,7 @@
           const data = await response.json();
 
           if (!response.ok) {
-            const failure = new Error(data.error || '解析失败');
-            failure.code = data.code;
-            throw failure;
+            throw new Error(data.error || '解析失败');
           }
 
           empty.style.display = 'none';
@@ -1151,9 +957,6 @@
         } catch (err) {
           error.textContent = err.message;
           error.style.display = 'block';
-          if (err.code === 'COOKIE_MISSING' || err.code === 'COOKIE_INVALID' || /Cookie/i.test(err.message)) {
-            openCookiePanel();
-          }
         } finally {
           submit.disabled = false;
           submit.textContent = '开始解析';

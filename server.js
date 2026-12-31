@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cookieStatus, diagnoseSlides, parseSlides, saveCookieFromUser } from './slides.js';
+import { diagnoseSlides, parseSlides, shutdownBrowser } from './slides.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,7 +29,7 @@ app.post('/api/parse', async (req, res) => {
       return res.status(400).json({ error: '请输入有效的抖音分享链接' });
     }
 
-    const resolvedUrl = await resolveShareUrl(shareUrl);
+    const resolvedUrl = await resolveShareUrlCached(shareUrl);
     const awemeId = extractAwemeId(resolvedUrl) || extractAwemeId(shareUrl);
 
     if (isSlidesUrl(resolvedUrl) || isSlidesUrl(shareUrl)) {
@@ -57,27 +57,12 @@ app.post('/api/parse', async (req, res) => {
   }
 });
 
-// Cookie 管理：页面上的「Cookie 设置」面板用这两个接口
-app.get('/api/cookie', (req, res) => {
-  res.json(cookieStatus());
-});
-
 // 排查用：看看请求抖音时到底拿到了什么
 app.get('/api/diagnose', async (req, res) => {
   try {
     res.json(await diagnoseSlides(String(req.query.aweme_id || '7724024528196511721')));
   } catch (error) {
     res.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/cookie', (req, res) => {
-  try {
-    const { cookie, envLocked, status } = saveCookieFromUser(req.body?.cookie);
-    console.log(`Cookie 已更新（来源：页面提交），长度 ${cookie.length}`);
-    res.json({ ok: true, envLocked, status });
-  } catch (error) {
-    res.status(400).json({ error: error.message });
   }
 });
 
@@ -136,6 +121,13 @@ app.listen(port, () => {
   console.log(`Douyin parser running at http://localhost:${port}`);
 });
 
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    shutdownBrowser();
+    process.exit(0);
+  });
+}
+
 
 function extractUrl(text) {
   const match = text.match(/https?:\/\/[^\s，。]+/i);
@@ -150,6 +142,20 @@ function extractUrl(text) {
   } catch {
     return null;
   }
+}
+
+// 短链跳转每次要一个来回（约 2~4 秒），短时间重复解析同一个链接没必要再走一次
+const resolveCache = new Map();
+const RESOLVE_TTL_MS = 30 * 60 * 1000;
+
+async function resolveShareUrlCached(url) {
+  const hit = resolveCache.get(url);
+  if (hit && Date.now() - hit.at < RESOLVE_TTL_MS) return hit.value;
+
+  const value = await resolveShareUrl(url);
+  if (resolveCache.size > 500) resolveCache.clear();
+  resolveCache.set(url, { value, at: Date.now() });
+  return value;
 }
 
 async function resolveShareUrl(url) {
@@ -324,6 +330,7 @@ function normalizeItem(item, pageUrl) {
   }
 
   const mediaUrl = toWatermarkFreeUrl(downloadUrl || playUrl);
+  rememberMedia(mediaUrl, playUrl, cover);
 
   return {
     id: item.aweme_id,
@@ -347,9 +354,11 @@ function buildSlidesResponse(slides, awemeId) {
   const images = slides.images.map((item) => {
     const n = item.index + 1;
     const imageExt = guessImageExt(item.image);
+    rememberMedia(item.image, item.video);
     return {
       index: n,
       kind: item.kind,
+      duration: item.duration || 0,
       image: item.image,
       video: item.video,
       imageDownload: item.image ? downloadLink(item.image, `${baseName}-${n}`, imageExt) : null,
@@ -368,6 +377,23 @@ function buildSlidesResponse(slides, awemeId) {
     motionCount: images.filter((i) => i.kind === 'motion').length,
     images,
   };
+}
+
+// 抖音的媒体 CDN 域名会变（douyinvod、zjcdn、byteimg…），枚举域名既容易漏又有 SSRF 风险。
+// 改成"解析时登记、下载时校验"：只有我们自己解析出来的地址才允许被代理。
+const ALLOWED_MEDIA_TTL_MS = 60 * 60 * 1000;
+const allowedMedia = new Map();
+
+function rememberMedia(...urls) {
+  const expiresAt = Date.now() + ALLOWED_MEDIA_TTL_MS;
+  for (const url of urls.flat()) {
+    if (typeof url === 'string' && url.startsWith('https://')) allowedMedia.set(url, expiresAt);
+  }
+  // 顺手清理过期项，避免无限增长
+  if (allowedMedia.size > 2000) {
+    const now = Date.now();
+    for (const [key, exp] of allowedMedia) if (exp < now) allowedMedia.delete(key);
+  }
 }
 
 function downloadLink(url, filename, ext) {
@@ -410,17 +436,10 @@ function toWatermarkFreeUrl(url) {
 }
 
 function isAllowedMediaUrl(value) {
-  try {
-    const url = new URL(value);
-    return (
-      url.protocol === 'https:' &&
-      /(^|\.)(douyin|douyinvod|douyinpic|byteimg|bytecdn|bytedance|ixigua|snssdk)\.com$/.test(
-        url.hostname,
-      )
-    );
-  } catch {
-    return false;
-  }
+  const expiresAt = allowedMedia.get(value);
+  if (expiresAt && expiresAt > Date.now()) return true;
+  if (expiresAt) allowedMedia.delete(value);
+  return false;
 }
 
 function sanitizeFilename(value) {
