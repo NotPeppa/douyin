@@ -266,6 +266,65 @@ function pickUrl(list) {
   return list.find((u) => typeof u === 'string' && u.includes('webp')) || list.find(Boolean) || null;
 }
 
+// ── 诊断 ────────────────────────────────────────────────────────────────────
+
+// 排查"为什么 Cookie 明明有效却解析不了"：把每一步的原始响应大小暴露出来。
+// 关键判据是 note 页的体积 —— 有数据约 1 MB，空壳约 72 KB。
+export async function diagnoseSlides(awemeId = '7724024528196511721') {
+  const steps = [];
+  const cookie = loadCookie();
+
+  const take = async (name, url, withCookie) => {
+    const started = Date.now();
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'user-agent': DESKTOP_UA,
+          accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+          'accept-language': 'zh-CN,zh;q=0.9',
+          referer: 'https://www.douyin.com/',
+          ...(withCookie && cookie ? { cookie } : {}),
+        },
+      });
+      const body = await res.text();
+      const ip = body.match(/usercip=([\d.]+)/i)?.[1] || null;
+      steps.push({
+        name,
+        status: res.status,
+        bytes: body.length,
+        elapsedMs: Date.now() - started,
+        hasImages: body.includes('\\"images\\":['),
+        seenIp: ip,
+      });
+    } catch (error) {
+      steps.push({ name, error: error.message, elapsedMs: Date.now() - started });
+    }
+  };
+
+  await take('douyin 首页', 'https://www.douyin.com/', false);
+  await take('note 页（不带 Cookie）', `https://www.douyin.com/note/${awemeId}`, false);
+  if (cookie) await take('note 页（带你的 Cookie）', `https://www.douyin.com/note/${awemeId}`, true);
+
+  const withCookie = steps.find((s) => s.name.includes('带你的 Cookie'));
+  let verdict;
+  if (!cookie) {
+    verdict = '还没有 Cookie，请先在「Cookie 设置」里粘贴一份。';
+  } else if (!withCookie) {
+    verdict = '带 Cookie 的请求没有执行。';
+  } else if (withCookie.error) {
+    verdict = `请求失败：${withCookie.error}。可能是容器无法访问 douyin.com（DNS / 网络 / 防火墙）。`;
+  } else if (withCookie.hasImages) {
+    verdict = '一切正常，这份 Cookie 可以解析。如果页面仍报错，请强刷页面后再试。';
+  } else if (withCookie.bytes < 100_000) {
+    verdict =
+      '服务器返回的是空壳页面（约 72KB）。Cookie 没被采纳，最常见原因是抖音按出口 IP 做了限制 —— 机房 IP、境外 IP 更容易被拦。可以换一台机器验证对比。';
+  } else {
+    verdict = '响应体积异常，请把这份诊断结果发出来。';
+  }
+
+  return { ok: Boolean(withCookie?.hasImages), cookie: cookieStatus(), steps, verdict };
+}
+
 // ── 对外入口 ────────────────────────────────────────────────────────────────
 
 // 返回 { pageUrl, title, images: [{ index, image, video, kind, duration }], via }

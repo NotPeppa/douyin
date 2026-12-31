@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cookieStatus, parseSlides, saveCookieFromUser } from './slides.js';
+import { cookieStatus, diagnoseSlides, parseSlides, saveCookieFromUser } from './slides.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,6 +60,15 @@ app.post('/api/parse', async (req, res) => {
 // Cookie 管理：页面上的「Cookie 设置」面板用这两个接口
 app.get('/api/cookie', (req, res) => {
   res.json(cookieStatus());
+});
+
+// 排查用：看看请求抖音时到底拿到了什么
+app.get('/api/diagnose', async (req, res) => {
+  try {
+    res.json(await diagnoseSlides(String(req.query.aweme_id || '7724024528196511721')));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
 
 app.post('/api/cookie', (req, res) => {
