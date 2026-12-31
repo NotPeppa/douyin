@@ -1,6 +1,7 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cookieStatus, parseSlides, saveCookieFromUser } from './slides.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +32,11 @@ app.post('/api/parse', async (req, res) => {
     const resolvedUrl = await resolveShareUrl(shareUrl);
     const awemeId = extractAwemeId(resolvedUrl) || extractAwemeId(shareUrl);
 
+    if (isSlidesUrl(resolvedUrl) || isSlidesUrl(shareUrl)) {
+      const slides = await parseSlides(resolvedUrl);
+      return res.json(buildSlidesResponse(slides, awemeId));
+    }
+
     if (!awemeId) {
       return res.status(422).json({
         error: '未能从分享链接中识别视频 ID，请确认链接是公开的抖音视频链接',
@@ -44,19 +50,45 @@ app.post('/api/parse', async (req, res) => {
     res.json(video);
   } catch (error) {
     console.error(error);
-    res.status(500).json({
+    res.status(error.code ? 400 : 500).json({
       error: error.message || '解析失败，请稍后重试',
+      code: error.code || null,
     });
   }
 });
 
+// Cookie 管理：页面上的「Cookie 设置」面板用这两个接口
+app.get('/api/cookie', (req, res) => {
+  res.json(cookieStatus());
+});
+
+app.post('/api/cookie', (req, res) => {
+  try {
+    const { cookie, envLocked, status } = saveCookieFromUser(req.body?.cookie);
+    console.log(`Cookie 已更新（来源：页面提交），长度 ${cookie.length}`);
+    res.json({ ok: true, envLocked, status });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
 app.get('/api/download', async (req, res) => {
+  proxyMedia(req, res, true);
+});
+
+// 动图内联预览：静图/视频都通过它代理，避免 CDN 的 referer 校验导致页面黑屏
+app.get('/api/preview', async (req, res) => {
+  proxyMedia(req, res, false);
+});
+
+async function proxyMedia(req, res, asAttachment) {
   try {
     const target = String(req.query.url || '');
     const filename = sanitizeFilename(String(req.query.filename || 'douyin-video'));
+    const ext = sanitizeExt(String(req.query.ext || 'mp4'));
 
     if (!isAllowedMediaUrl(target)) {
-      return res.status(400).send('无效的视频下载地址');
+      return res.status(400).send('无效的媒体地址');
     }
 
     const upstream = await fetch(target, {
@@ -68,11 +100,13 @@ app.get('/api/download', async (req, res) => {
     });
 
     if (!upstream.ok || !upstream.body) {
-      return res.status(502).send('视频拉取失败');
+      return res.status(502).send('媒体拉取失败');
     }
 
-    res.setHeader('content-type', upstream.headers.get('content-type') || 'video/mp4');
-    res.setHeader('content-disposition', buildContentDisposition(filename));
+    res.setHeader('content-type', upstream.headers.get('content-type') || defaultContentType(ext));
+    if (asAttachment) {
+      res.setHeader('content-disposition', buildContentDisposition(filename, ext));
+    }
 
     const contentLength = upstream.headers.get('content-length');
     if (contentLength) {
@@ -87,11 +121,12 @@ app.get('/api/download', async (req, res) => {
     console.error(error);
     res.status(500).send('下载失败');
   }
-});
+}
 
 app.listen(port, () => {
   console.log(`Douyin parser running at http://localhost:${port}`);
 });
+
 
 function extractUrl(text) {
   const match = text.match(/https?:\/\/[^\s，。]+/i);
@@ -129,6 +164,7 @@ function extractAwemeId(url) {
       parsed.searchParams.get('aweme_id'),
       parsed.pathname.match(/\/video\/(\d+)/)?.[1],
       parsed.pathname.match(/\/note\/(\d+)/)?.[1],
+      parsed.pathname.match(/\/slides\/(\d+)/)?.[1],
     ];
     return candidates.find(Boolean) || null;
   } catch {
@@ -293,6 +329,63 @@ function normalizeItem(item, pageUrl) {
   };
 }
 
+function isSlidesUrl(url) {
+  return /\/(share\/)?(slides|note)\//.test(String(url || ''));
+}
+
+function buildSlidesResponse(slides, awemeId) {
+  const baseName = slides.title || `douyin-${awemeId}`;
+  const images = slides.images.map((item) => {
+    const n = item.index + 1;
+    const imageExt = guessImageExt(item.image);
+    return {
+      index: n,
+      kind: item.kind,
+      image: item.image,
+      video: item.video,
+      imageDownload: item.image ? downloadLink(item.image, `${baseName}-${n}`, imageExt) : null,
+      videoDownload: item.video ? downloadLink(item.video, `${baseName}-${n}-动图`, 'mp4') : null,
+      videoPreview: item.video ? previewLink(item.video) : null,
+    };
+  });
+
+  return {
+    type: 'slides',
+    id: awemeId,
+    title: baseName,
+    pageUrl: slides.pageUrl,
+    via: slides.via,
+    total: images.length,
+    motionCount: images.filter((i) => i.kind === 'motion').length,
+    images,
+  };
+}
+
+function downloadLink(url, filename, ext) {
+  return `/api/download?url=${encodeURIComponent(url)}&filename=${encodeURIComponent(filename)}&ext=${ext}`;
+}
+
+function previewLink(url) {
+  return `/api/preview?url=${encodeURIComponent(url)}`;
+}
+
+function guessImageExt(url) {
+  return /\.jpe?g(\?|$)/i.test(String(url || '')) ? 'jpeg' : 'webp';
+}
+
+function sanitizeExt(value) {
+  const ext = String(value).toLowerCase().replace(/[^a-z0-9]/g, '');
+  return ['mp4', 'webp', 'jpeg', 'jpg', 'png', 'gif'].includes(ext) ? ext : 'mp4';
+}
+
+function defaultContentType(ext) {
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'jpeg' || ext === 'jpg') return 'image/jpeg';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'gif') return 'image/gif';
+  return 'video/mp4';
+}
+
 function firstUrl(urls) {
   return Array.isArray(urls) ? urls.find(Boolean) : null;
 }
@@ -329,9 +422,9 @@ function sanitizeFilename(value) {
     .slice(0, 80) || 'douyin-video';
 }
 
-function buildContentDisposition(filename) {
-  const fallback = filename.replace(/[^\x20-\x7e]+/g, '').trim() || 'douyin-video';
-  return `attachment; filename="${fallback}.mp4"; filename*=UTF-8''${encodeRFC5987(`${filename}.mp4`)}`;
+function buildContentDisposition(filename, ext = 'mp4') {
+  const fallback = filename.replace(/[^\x20-\x7e]+/g, '').trim() || 'douyin-media';
+  return `attachment; filename="${fallback}.${ext}"; filename*=UTF-8''${encodeRFC5987(`${filename}.${ext}`)}`;
 }
 
 function encodeRFC5987(value) {

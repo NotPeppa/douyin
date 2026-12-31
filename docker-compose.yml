@@ -9,3 +9,6 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
+      # 图文解析需要的匿名 Cookie（ttwid / __ac_signature / __ac_nonce）
+      # 在 .env 里写一行 DOUYIN_COOKIE=... 即可，内容由 `npm run cookie` 生成
+      DOUYIN_COOKIE: ${DOUYIN_COOKIE:-}

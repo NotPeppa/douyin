@@ -380,6 +380,10 @@
         display: none;
       }
 
+      .card.slides-mode {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
       .result-content {
         grid-template-columns: 96px minmax(0, 1fr) auto;
         align-items: center;
@@ -408,6 +412,184 @@
         margin: 0;
         color: var(--soft);
         line-height: 1.6;
+      }
+
+      .cookie-panel {
+        margin-top: 18px;
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.02);
+        overflow: hidden;
+      }
+
+      .cookie-toggle {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        padding: 14px 18px;
+        background: none;
+        border: 0;
+        color: var(--text);
+        font-size: 14px;
+        cursor: pointer;
+        text-align: left;
+      }
+
+      .cookie-state {
+        margin-left: auto;
+        font-size: 12px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--line-strong);
+        color: var(--soft);
+      }
+
+      .cookie-state.ok {
+        color: var(--green);
+        border-color: rgba(128, 240, 191, 0.4);
+      }
+
+      .cookie-state.warn {
+        color: #ffd479;
+        border-color: rgba(255, 212, 121, 0.4);
+      }
+
+      .cookie-body {
+        padding: 0 18px 18px;
+        display: grid;
+        gap: 12px;
+      }
+
+      .cookie-hint {
+        margin: 0;
+        color: var(--soft);
+        font-size: 13px;
+        line-height: 1.7;
+      }
+
+      .cookie-body textarea {
+        width: 100%;
+        min-height: 96px;
+        padding: 12px 14px;
+        border-radius: 14px;
+        border: 1px solid var(--line);
+        background: rgba(5, 5, 7, 0.55);
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        line-height: 1.6;
+        resize: vertical;
+      }
+
+      .cookie-actions {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .cookie-actions button {
+        min-height: 40px;
+        padding: 0 18px;
+        border-radius: 999px;
+        border: 0;
+        background: linear-gradient(135deg, var(--cyan), var(--pink));
+        color: #08060e;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .cookie-msg {
+        font-size: 13px;
+      }
+
+      .cookie-msg.ok { color: var(--green); }
+      .cookie-msg.err { color: var(--danger); }
+
+      .cookie-meta {
+        margin: 0;
+        color: var(--soft);
+        font-size: 12px;
+        line-height: 1.7;
+      }
+
+      .gallery {
+        display: none;
+        margin-top: 18px;
+      }
+
+      .gallery-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+        gap: 14px;
+        margin-top: 14px;
+      }
+
+      .gallery-item {
+        position: relative;
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        overflow: hidden;
+        background: #15131e;
+      }
+
+      .gallery-item img,
+      .gallery-item video {
+        display: block;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        object-fit: cover;
+        background: #0d0b14;
+      }
+
+      .gallery-badge {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        background: rgba(5, 5, 7, 0.72);
+        border: 1px solid var(--line-strong);
+        color: var(--text);
+      }
+
+      .gallery-item.motion .gallery-badge {
+        background: linear-gradient(135deg, var(--cyan), var(--pink));
+        color: #08060e;
+        border-color: transparent;
+        font-weight: 600;
+      }
+
+      .gallery-actions {
+        display: flex;
+        gap: 8px;
+        padding: 10px;
+      }
+
+      .gallery-actions a {
+        flex: 1;
+        text-align: center;
+        padding: 8px 6px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        color: var(--text);
+        text-decoration: none;
+        font-size: 13px;
+        line-height: 1.2;
+      }
+
+      .gallery-actions a.primary {
+        border-color: transparent;
+        background: linear-gradient(135deg, var(--cyan), var(--pink));
+        color: #08060e;
+        font-weight: 600;
+      }
+
+      .gallery-actions a:hover {
+        filter: brightness(1.08);
       }
 
       .download {
@@ -669,7 +851,7 @@
           <section class="parser" aria-labelledby="parser-title">
             <div class="parser-label-row">
               <label id="parser-title" for="url">粘贴抖音分享内容</label>
-              <span class="support">支持 v.douyin.com 短链和 douyin.com 视频链接</span>
+              <span class="support">支持 v.douyin.com 短链、视频链接和图文作品</span>
             </div>
             <form id="parse-form">
               <div class="paste-bar">
@@ -679,6 +861,26 @@
               <span class="hint">提示：直接粘贴完整分享文案即可，系统会自动识别其中的链接。</span>
             </form>
             <div id="error" class="error" role="alert"></div>
+
+            <div class="cookie-panel">
+              <button id="cookie-toggle" class="cookie-toggle" type="button">
+                Cookie 设置
+                <span id="cookie-state" class="cookie-state">检查中…</span>
+              </button>
+              <div id="cookie-body" class="cookie-body" hidden>
+                <p class="cookie-hint">
+                  图文作品需要一份抖音 Cookie。手机端用抓包工具（Hermes 等）打开一次抖音，
+                  从任意请求头里复制整段 Cookie 粘贴到这里即可；会自动只保留
+                  <code>ttwid</code>、<code>__ac_signature</code>、<code>__ac_nonce</code> 三项。
+                </p>
+                <textarea id="cookie-input" placeholder="ttwid=...; __ac_signature=...; __ac_nonce=..."></textarea>
+                <div class="cookie-actions">
+                  <button id="cookie-save" type="button">保存 Cookie</button>
+                  <span id="cookie-msg" class="cookie-msg"></span>
+                </div>
+                <p id="cookie-meta" class="cookie-meta"></p>
+              </div>
+            </div>
           </section>
 
           <section class="result-stage" aria-label="解析结果">
@@ -694,6 +896,10 @@
               </div>
               <a id="download" class="download" href="#">下载视频</a>
             </article>
+            <div id="gallery" class="gallery">
+              <p id="gallery-summary" class="meta"></p>
+              <div id="gallery-grid" class="gallery-grid"></div>
+            </div>
           </section>
         </div>
       </section>
@@ -757,6 +963,163 @@
       const title = document.querySelector('#title');
       const meta = document.querySelector('#meta');
       const download = document.querySelector('#download');
+      const gallery = document.querySelector('#gallery');
+      const gallerySummary = document.querySelector('#gallery-summary');
+      const galleryGrid = document.querySelector('#gallery-grid');
+
+      function renderSlides(data) {
+        card.classList.add('slides-mode');
+        card.style.display = 'grid';
+        cover.style.display = 'none';
+        download.style.display = 'none';
+
+        title.textContent = data.title || '未命名图文';
+        meta.textContent = `图文作品 · ${data.total} 张${data.motionCount ? `（其中 ${data.motionCount} 张为动态图片）` : ''}`;
+
+        gallery.style.display = 'block';
+        gallerySummary.textContent = data.motionCount
+          ? '动态图片已同时提供原图与动图视频（mp4）两种下载。'
+          : '该作品全部为静态图片。';
+        galleryGrid.innerHTML = '';
+
+        for (const item of data.images) {
+          const box = document.createElement('div');
+          box.className = `gallery-item ${item.kind === 'motion' ? 'motion' : ''}`;
+
+          if (item.kind === 'motion' && item.video) {
+            const movie = document.createElement('video');
+            movie.src = item.videoPreview || item.video;
+            movie.muted = true;
+            movie.loop = true;
+            movie.autoplay = true;
+            movie.playsInline = true;
+            movie.setAttribute('muted', '');
+            movie.setAttribute('playsinline', '');
+            box.appendChild(movie);
+          } else {
+            const img = document.createElement('img');
+            img.src = item.image || '';
+            img.alt = `第 ${item.index} 张`;
+            img.loading = 'lazy';
+            box.appendChild(img);
+          }
+
+          const badge = document.createElement('span');
+          badge.className = 'gallery-badge';
+          badge.textContent = `${item.index}${item.kind === 'motion' ? ' · 动图' : ''}`;
+          box.appendChild(badge);
+
+          const actions = document.createElement('div');
+          actions.className = 'gallery-actions';
+
+          if (item.imageDownload) {
+            const a = document.createElement('a');
+            a.href = item.imageDownload;
+            a.textContent = '原图';
+            a.setAttribute('download', '');
+            actions.appendChild(a);
+          }
+
+          if (item.videoDownload) {
+            const a = document.createElement('a');
+            a.href = item.videoDownload;
+            a.className = 'primary';
+            a.textContent = '动图 mp4';
+            a.setAttribute('download', '');
+            actions.appendChild(a);
+          }
+
+          box.appendChild(actions);
+          galleryGrid.appendChild(box);
+        }
+      }
+
+      function renderVideo(data) {
+        card.classList.remove('slides-mode');
+        gallery.style.display = 'none';
+        galleryGrid.innerHTML = '';
+        cover.style.display = data.cover ? 'block' : 'none';
+        download.style.display = '';
+        card.style.display = 'grid';
+        cover.src = data.cover || '';
+        title.textContent = data.title || '未命名视频';
+        meta.textContent = [data.author, data.duration ? `${Math.round(data.duration / 1000)} 秒` : ''].filter(Boolean).join(' / ');
+        download.href = data.downloadUrl;
+        download.setAttribute('download', '');
+      }
+
+      const cookieToggle = document.querySelector('#cookie-toggle');
+      const cookieBody = document.querySelector('#cookie-body');
+      const cookieState = document.querySelector('#cookie-state');
+      const cookieInput = document.querySelector('#cookie-input');
+      const cookieSave = document.querySelector('#cookie-save');
+      const cookieMsg = document.querySelector('#cookie-msg');
+      const cookieMeta = document.querySelector('#cookie-meta');
+
+      cookieToggle.addEventListener('click', () => {
+        cookieBody.hidden = !cookieBody.hidden;
+      });
+
+      function openCookiePanel() {
+        cookieBody.hidden = false;
+        cookieInput.focus();
+      }
+
+      function renderCookieStatus(status) {
+        if (!status.configured) {
+          cookieState.textContent = '未设置';
+          cookieState.className = 'cookie-state warn';
+        } else if (status.envLocked) {
+          cookieState.textContent = '来自环境变量';
+          cookieState.className = 'cookie-state ok';
+        } else {
+          cookieState.textContent = status.lastOkAt ? '已生效' : '已保存';
+          cookieState.className = 'cookie-state ok';
+        }
+
+        const parts = [status.note];
+        if (status.savedAt) parts.push(`保存于 ${new Date(status.savedAt).toLocaleString('zh-CN')}`);
+        if (status.lastOkAt) parts.push(`最后成功解析 ${new Date(status.lastOkAt).toLocaleString('zh-CN')}`);
+        cookieMeta.textContent = parts.filter(Boolean).join(' · ');
+      }
+
+      async function refreshCookieStatus() {
+        try {
+          const res = await fetch('/api/cookie');
+          renderCookieStatus(await res.json());
+        } catch {
+          cookieState.textContent = '状态未知';
+        }
+      }
+
+      cookieSave.addEventListener('click', async () => {
+        cookieSave.disabled = true;
+        cookieMsg.textContent = '';
+        cookieMsg.className = 'cookie-msg';
+        try {
+          const res = await fetch('/api/cookie', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cookie: cookieInput.value }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || '保存失败');
+
+          cookieMsg.textContent = data.envLocked
+            ? '已保存，但服务端设置了 DOUYIN_COOKIE 环境变量，环境变量优先。'
+            : '已保存 ✓';
+          cookieMsg.className = 'cookie-msg ok';
+          cookieInput.value = '';
+          renderCookieStatus(data.status);
+        } catch (err) {
+          cookieMsg.textContent = err.message;
+          cookieMsg.className = 'cookie-msg err';
+        } finally {
+          cookieSave.disabled = false;
+        }
+      });
+
+      refreshCookieStatus();
 
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
@@ -773,20 +1136,24 @@
           const data = await response.json();
 
           if (!response.ok) {
-            throw new Error(data.error || '解析失败');
+            const failure = new Error(data.error || '解析失败');
+            failure.code = data.code;
+            throw failure;
           }
 
           empty.style.display = 'none';
-          card.style.display = 'grid';
-          cover.src = data.cover || '';
-          cover.style.display = data.cover ? 'block' : 'none';
-          title.textContent = data.title || '未命名视频';
-          meta.textContent = [data.author, data.duration ? `${Math.round(data.duration / 1000)} 秒` : ''].filter(Boolean).join(' / ');
-          download.href = data.downloadUrl;
-          download.setAttribute('download', '');
+
+          if (data.type === 'slides') {
+            renderSlides(data);
+          } else {
+            renderVideo(data);
+          }
         } catch (err) {
           error.textContent = err.message;
           error.style.display = 'block';
+          if (err.code === 'COOKIE_MISSING' || err.code === 'COOKIE_INVALID' || /Cookie/i.test(err.message)) {
+            openCookiePanel();
+          }
         } finally {
           submit.disabled = false;
           submit.textContent = '开始解析';

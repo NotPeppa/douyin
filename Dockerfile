@@ -1,4 +1,4 @@
-FROM node:20-alpine
+FROM node:22-alpine
 
 ENV NODE_ENV=production \
     PORT=3000
@@ -10,7 +10,11 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY server.js ./
+COPY slides.js ./
 COPY public ./public
+
+# 本地文件权限可能是 600，COPY 会原样带进镜像，导致非 root 的 node 用户读不到
+RUN chmod -R a+rX /app
 
 # node 镜像自带非 root 用户，避免容器内以 root 运行
 USER node
